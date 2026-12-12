@@ -87,8 +87,8 @@ class SFTDataset(Dataset):
         # Tokenize responses with right padding since they are predicted left->right.
         response_toks = self.tokenizer(responses, add_special_tokens=False, padding=self.padding, truncation=self.truncation, max_length=self.max_response_length, padding_side="right", return_tensors="pt")
 
-        prompt_input_ids, prompt_attention_mask = prompt_toks["input_ids"].squeeze(), prompt_toks["attention_mask"].squeeze()
-        response_input_ids, response_attention_mask = response_toks["input_ids"].squeeze(), response_toks["attention_mask"].squeeze()
+        prompt_input_ids, prompt_attention_mask = prompt_toks["input_ids"], prompt_toks["attention_mask"]
+        response_input_ids, response_attention_mask = response_toks["input_ids"], response_toks["attention_mask"]
 
         input_ids = torch.cat([prompt_input_ids, response_input_ids], dim=1)
         attention_mask = torch.cat([prompt_attention_mask, response_attention_mask], dim=1)
@@ -144,7 +144,8 @@ def get_dataloaders(
         dataloaders[split] = DataLoader(
             dataset, 
             batch_size=bs_for_dataloader, 
-            shuffle=shuffle, 
+            # only shuffle train; maintain fixed eval order
+            shuffle=shuffle and split == 'train',
             collate_fn=dataset.collate_fn,
             num_workers=num_workers,
             pin_memory=pin_memory,
