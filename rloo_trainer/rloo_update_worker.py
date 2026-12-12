@@ -60,6 +60,7 @@ class RLOOUpdateWorker:
         if warmup_ratio > 0:
             raise NotImplementedError("Warmup ratio > 0 is not supported for constant learning rate schedule")
         self.num_training_steps = num_training_steps
+        self.max_importance_ratio = 2.0
 
     def tear_down(self):
         """Release model/optimizer objects and clear GPU memory."""
@@ -179,8 +180,9 @@ class RLOOUpdateWorker:
                 )
                 all_metrics.append(curr_update_metrics)
             update_metrics = {}
-            for metric_name in all_metrics[0].keys():
-                update_metrics[metric_name] = np.mean([metric[metric_name] for metric in all_metrics]).item()
+            for metric_name in all_metrics[-1].keys():
+                values = [metric[metric_name] for metric in all_metrics if metric_name in metric]
+                update_metrics[metric_name] = np.mean(values).item()
         else:
             update_metrics = self.update(
                 input_ids,
@@ -206,14 +208,107 @@ class RLOOUpdateWorker:
         is_update_step: bool = True,
         device='cuda',
     ):
-        # TODO(student): implement one RLOO policy update.
         # Inputs arrive flattened as [batch_size * group_size, seq_len].
-        # Required pieces:
-        # 1) Compute per-token log-probs on target tokens under current policy.
-        # 2) Build leave-one-out baseline within each response group.
-        # 3) Compute policy-gradient loss using advantages (and importance weights
-        #    if sample_log_probs are provided).
-        # 4) Add entropy regularization and optional KL penalty to ref model.
-        # 5) Backward pass; if `is_update_step`, clip and step optimizer/scheduler.
-        # 6) Return scalar metrics used by trainer logging.
-        raise NotImplementedError("This function is not implemented")
+        # input_ids contains both the prompt and response tokens, concatenated into a 
+        # single sequence
+        input_ids = torch.as_tensor(input_ids, device=device)
+        attention_mask = torch.as_tensor(attention_mask, device=device)
+        is_response_token = torch.as_tensor(is_response_token, device=device)
+        rewards = torch.as_tensor(rewards, dtype=torch.float32, device=device)
+
+        # 1) Per-token log-probs of the sampled tokens under the current policy
+        logits = self.model(input_ids=input_ids, attention_mask=attention_mask).logits
+        # discard the final logits bc they predict the next token after the end of 
+        # the input sequence
+        logits = logits[:, :-1]
+        # shift seq one pos to the left to get targets
+        targets = input_ids[:, 1:]
+
+        # construct the mask
+        mask = (is_response_token[:, 1:] * attention_mask[:, 1:]).float()
+        # count response tokens per seq, with floor 1
+        num_tokens = mask.sum(-1).clamp(min=1)                # [B*k]
+        # total response tokens across batch
+        total_tokens = mask.sum().clamp(min=1)
+
+        log_probs = torch.log_softmax(logits.float(), -1)     # [B*k, T, V]
+        del logits
+        # extract log-prob of the actual sampled token
+        token_logp = log_probs.gather(-1, targets.unsqueeze(-1)).squeeze(-1) * mask
+        # sum across seq dimension
+        seq_logp = token_logp.sum(-1)                         # [B*k]
+
+        # 2) Leave-one-out baseline within each group of k samples
+        r = rewards.view(-1, self.group_size)                 # [B, k]
+        # calculate avg reward of all the other responses in the same group
+        assert self.group_size > 1
+        baseline = (r.sum(1, keepdim=True) - r) / (self.group_size - 1)
+        advantages = (r - baseline).view(-1)                  # [B*k]
+
+        # 3) Policy-gradient loss. If sample_log_probs are available, reweight
+        # by importance weights
+        # sample_log_probs are the log probs from the sampling model when it originally
+        # generated the responses
+        if sample_log_probs is not None:
+            sample_logp = torch.as_tensor(sample_log_probs, dtype=torch.float32, device=device)
+            log_ratio = seq_logp.detach() - sample_logp
+            raw_ratio = torch.exp(log_ratio)
+            ratio = raw_ratio.clamp(max=self.max_importance_ratio)
+        else:
+            log_ratio = torch.zeros_like(seq_logp)
+            raw_ratio = ratio = torch.ones_like(seq_logp)
+        pg_loss = -(ratio * advantages * seq_logp).mean()
+
+        # Mean per-token entropy over response tokens
+        token_entropy = -(log_probs.exp() * log_probs).sum(-1)    # [B*k, T]
+        entropy = (token_entropy * mask).sum() / total_tokens
+
+        # KL penalty
+        kl_loss = torch.zeros((), device=device)
+        if self.kl_divergence_coefficient > 0:
+            with torch.no_grad():
+                ref_logits = self.ref_model(input_ids=input_ids, attention_mask=attention_mask).logits[:, :-1]
+                ref_token_logp = torch.log_softmax(ref_logits.float(), -1).gather(-1, targets.unsqueeze(-1)).squeeze(-1)
+                del ref_logits
+            diff = (ref_token_logp - token_logp) * mask
+            token_kl = torch.exp(diff) - diff - 1
+            kl_loss = (token_kl * mask).sum() / total_tokens
+
+        loss = (
+            pg_loss
+            - self.entropy_coefficient * entropy
+            + self.kl_divergence_coefficient * kl_loss
+        )
+        (loss / self.gradient_accumulation_steps).backward()
+
+        metrics = {
+            "loss": loss.item(),
+            "pg_loss": pg_loss.item(),
+            "entropy": entropy.item(),
+            "kl_loss": kl_loss.item(),
+            "reward_mean": rewards.mean().item(),
+            "adv_abs_mean": advantages.abs().mean().item(),
+            "response_len_mean": num_tokens.mean().item(),
+            "zero_signal_group_frac": (r.std(1) == 0).float().mean().item(),
+        }
+
+        if is_update_step:
+            max_norm = (
+                self.gradient_clipping
+                if self.gradient_clipping and self.gradient_clipping > 0
+                else float('inf')
+            )
+
+            grad_norm = torch.nn.utils.clip_grad_norm_(
+                self.model.parameters(), max_norm
+            )
+
+            self.optimizer.step()
+            self.scheduler.step()
+            self.optimizer.zero_grad(set_to_none=True)
+
+            metrics["grad_norm"] = grad_norm.item()
+            metrics["lr"] = self.scheduler.get_last_lr()[0]
+
+        return metrics
+
