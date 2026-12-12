@@ -51,6 +51,12 @@ if [[ $num_lrs -ne $num_epochs || $num_lrs -ne $num_betas || $num_lrs -ne $num_l
     exit 1
 fi
 
+# MODAL_DETACH=1 keeps each run alive if this terminal/laptop disconnects.
+modal_run=(modal run)
+if [[ "${MODAL_DETACH:-0}" == "1" ]]; then
+    modal_run+=(--detach)
+fi
+
 for i in "${!lrs[@]}"; do
     curr_lr="${lrs[$i]}"
     curr_epochs="${epochs[$i]}"
@@ -59,7 +65,7 @@ for i in "${!lrs[@]}"; do
     wandb_name="${WANDB_NAME_PREFIX:-loss${curr_loss_type}_lr${curr_lr}_beta${curr_beta}_ep${curr_epochs}}"
 
     command=(
-        modal run "$PROJECT_ROOT/modal_train.py"
+        "${modal_run[@]}" "$PROJECT_ROOT/modal_train.py"
         ipo
         --model_name "$model_name"
         --dataset_name "$dataset_name"

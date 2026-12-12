@@ -70,6 +70,63 @@ def save_checkpoint(model, tokenizer, optimizer, scheduler, output_dir):
     }, os.path.join(output_dir, 'train_states.pth'))
     print(f"Model saved to {output_dir}")
 
+def seq_logp(logits, targets, mask, average):
+    lp = (torch.log_softmax(logits.float(), -1).gather(-1, targets.unsqueeze(-1)).squeeze(-1) * mask).sum(-1)
+    return lp / mask.sum(-1).clamp(min=1) if average else lp
+
+def compute_loss(model, reference_model, batch, beta, loss_type, average_logps):
+    input_ids_w = batch["input_ids_w"].to(model.device)
+    attention_mask_w = batch["attention_mask_w"].to(model.device)
+    is_response_token_w = batch["is_response_token_w"].to(model.device)
+
+    input_ids_l = batch["input_ids_l"].to(model.device)
+    attention_mask_l = batch["attention_mask_l"].to(model.device)
+    is_response_token_l = batch["is_response_token_l"].to(model.device)
+
+    logits_w = model(input_ids=input_ids_w, attention_mask=attention_mask_w).logits
+    logits_w = logits_w[:, :-1]
+    targets_w = input_ids_w[:, 1:]
+    mask_w =  is_response_token_w[:, 1:] * attention_mask_w[:, 1:]
+
+    logits_l = model(input_ids=input_ids_l, attention_mask=attention_mask_l).logits
+    logits_l = logits_l[:, :-1]
+    targets_l = input_ids_l[:, 1:]
+    mask_l = is_response_token_l[:, 1:] * attention_mask_l[:, 1:]
+
+    pi_w = seq_logp(logits_w, targets_w, mask_w, average_logps)
+    pi_l = seq_logp(logits_l, targets_l, mask_l, average_logps)
+
+    with torch.no_grad():
+        ref_logits_w = reference_model(input_ids=input_ids_w, attention_mask=attention_mask_w).logits[:, :-1]
+        ref_logits_l = reference_model(input_ids=input_ids_l, attention_mask=attention_mask_l).logits[:, :-1]
+        ref_w = seq_logp(ref_logits_w, targets_w, mask_w, average_logps)
+        ref_l = seq_logp(ref_logits_l, targets_l, mask_l, average_logps)
+
+    h = (pi_w - ref_w) - (pi_l - ref_l)
+    if loss_type == 'ipo':
+        loss = ((h - 1 / (2 * beta)) ** 2).mean()
+    else:
+        loss = -F.logsigmoid(beta * h).mean()
+    return loss, h.detach()
+
+@torch.no_grad()
+def evaluate(model, reference_model, dataloader, beta, loss_type, average_logps, max_batches=None):
+    was_training = model.training
+    model.eval()
+    total_loss, total_acc, total_margin, n = 0.0, 0.0, 0.0, 0
+    for i, batch in enumerate(tqdm.tqdm(dataloader, desc="eval")):
+        if max_batches is not None and i >= max_batches:
+            break
+        loss, h = compute_loss(model, reference_model, batch, beta, loss_type, average_logps)
+        batch_sz = h.shape[0]
+        total_loss += loss.item() * batch_sz
+        total_acc += (h > 0).float().sum().item()
+        total_margin += h.sum().item()
+        n += batch_sz
+    if was_training:
+        model.train()
+    return {"eval/loss": total_loss / n, "eval/pref_acc": total_acc / n, "eval/margin": total_margin / n}
+
 def train(
     model, 
     tokenizer, 
@@ -86,15 +143,49 @@ def train(
     gradient_clipping=1.0,
     beta=0.1,
     average_logps=False,
-    loss_type='ipo',
+    loss_type='dpo',
+    max_steps=-1,
+    max_eval_batches=None,
 ):
-    # TODO(student): implement IPO/DPO-style pairwise optimization.
-    # Expected high-level flow:
-    # 1) Compute policy log-probs for chosen/rejected responses.
-    # 2) Compute frozen-reference log-probs for chosen/rejected responses.
-    # 3) Build the pairwise objective (IPO or related variant).
-    # 4) Apply gradient accumulation, clipping, logging, and checkpointing.
-    raise NotImplementedError("This function is not implemented")
+    global_step = 0
+    for epoch in range(num_epochs):
+        if max_steps > 0 and global_step >= max_steps:
+            break
+        optimizer.zero_grad()
+        accum_loss = 0.0
+        for micro_step, batch in enumerate(tqdm.tqdm(train_dataloader, desc=f"epoch {epoch}")):
+            loss, _ = compute_loss(model, reference_model, batch, beta, loss_type, average_logps)
+            (loss / gradient_accumulation_steps).backward()
+            accum_loss += loss.item() / gradient_accumulation_steps
+            
+            if (micro_step + 1) % gradient_accumulation_steps == 0:
+                if gradient_clipping is not None and gradient_clipping > 0:
+                    grad_norm = torch.nn.utils.clip_grad_norm_(model.parameters(), gradient_clipping)
+                else:
+                    grad_norm = torch.nn.utils.clip_grad_norm_(model.parameters(), float('inf'))
+                optimizer.step()
+                scheduler.step()
+                optimizer.zero_grad()
+                global_step += 1
+                wandb.log({
+                    "train/loss": accum_loss,
+                    "train/grad_norm": grad_norm.item(),
+                    "train/lr": scheduler.get_last_lr()[0],
+                    "epoch": epoch,
+                }, step=global_step)
+                accum_loss = 0.0
+
+                if max_steps > 0 and global_step >= max_steps:
+                    break
+
+    metrics = evaluate(model, reference_model, test_dataloader, beta, loss_type, average_logps,
+                       max_batches=max_eval_batches)
+    wandb.log(metrics, step=global_step)
+    print(f"Final eval/loss={metrics['eval/loss']:.4f}")
+
+    if save_model:
+        save_checkpoint(model=model, tokenizer=tokenizer, optimizer=optimizer, scheduler=scheduler, output_dir=output_dir)
+
 
 def main():
     parser = argparse.ArgumentParser()
@@ -118,6 +209,8 @@ def main():
     parser.add_argument('--beta', type=float, default=0.1)
     parser.add_argument('--average_logps', type=int, default=0)
     parser.add_argument('--loss_type', type=str, default='dpo')
+    parser.add_argument('--max_steps', type=int, default=-1, help='stop after this many optimizer steps')
+    parser.add_argument('--max_eval_batches', type=int, default=None, help='cap on test batches for the final eval')
     args = parser.parse_args()
 
     wandb.init(project=args.wandb_project, name=args.wandb_name)
@@ -163,7 +256,9 @@ def main():
         args.gradient_clipping,
         args.beta,
         args.average_logps,
-        args.loss_type
+        args.loss_type,
+        args.max_steps,
+        args.max_eval_batches,
     )
 
 if __name__ == "__main__":
