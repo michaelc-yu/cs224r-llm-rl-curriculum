@@ -146,6 +146,57 @@ def _run_eval(eval_args: list[str]) -> str:
     return "Finished evaluation run and persisted results to the Modal volume."
 
 
+def _split_jobs(args: list[str]) -> tuple[list[tuple[str, str]], list[str]]:
+    """Pull `--job <model_path> <output_name>` triples out of an eval_many argument list."""
+    jobs, common, i = [], [], 0
+    while i < len(args):
+        if args[i] == "--job":
+            jobs.append((args[i + 1], args[i + 2]))
+            i += 3
+        else:
+            common.append(args[i])
+            i += 1
+    return jobs, common
+
+
+def _run_eval_many(eval_args: list[str]) -> str:
+    """Evaluate several checkpoints one after another in one container.
+
+    Each job runs countdown_eval.py in its own process (so vLLM frees the GPU between
+    models) with --skip_existing, and the volume is committed after every job, so a
+    relaunch resumes where a cancelled one stopped. A /vol checkpoint that does not exist
+    is skipped with a warning instead of failing the whole batch.
+    """
+    jobs, common = _split_jobs(eval_args)
+    (REMOTE_VOLUME_ROOT / "cache" / "huggingface" / "datasets").mkdir(parents=True, exist_ok=True)
+    env = os.environ.copy()
+    hf_home = REMOTE_VOLUME_ROOT / "cache" / "huggingface"
+    env.setdefault("HF_HOME", str(hf_home))
+    env.setdefault("HF_DATASETS_CACHE", str(hf_home / "datasets"))
+    env.setdefault("TOKENIZERS_PARALLELISM", "false")
+
+    done, skipped, failed = [], [], []
+    for n, (model_path, output_name) in enumerate(jobs, 1):
+        print(f"=== [{n}/{len(jobs)}] {output_name} <- {model_path}", flush=True)
+        if model_path.startswith("/vol") and not Path(model_path).exists():
+            print(f"WARNING: {model_path} not found; skipping", flush=True)
+            skipped.append(output_name)
+            continue
+        command = ["python", "evaluation/countdown_eval.py", *common, "--skip_existing",
+                   "--model_path", model_path, "--output_name", output_name]
+        print(f"Executing command in Modal: {shlex.join(command)}", flush=True)
+        result = subprocess.run(command, cwd=str(REMOTE_PROJECT_ROOT), env=env)
+        TRAINING_VOLUME.commit()
+        (done if result.returncode == 0 else failed).append(output_name)
+
+    summary = (f"eval_many: {len(done)} done, {len(skipped)} skipped (checkpoint missing): "
+               f"{skipped}, {len(failed)} failed: {failed}")
+    print(summary, flush=True)
+    if failed:
+        raise RuntimeError(summary)
+    return summary
+
+
 @app.function(
     image=base_image,
     gpu=GPU_CONFIG,
@@ -198,11 +249,24 @@ def run_eval(eval_args: list[str]) -> str:
     return _run_eval(eval_args)
 
 
+@app.function(
+    image=base_image,
+    gpu=GPU_CONFIG,
+    cpu=CPU_COUNT,
+    timeout=TIMEOUT_SECONDS,
+    startup_timeout=STARTUP_TIMEOUT_SECONDS,
+    volumes={str(REMOTE_VOLUME_ROOT): TRAINING_VOLUME},
+    secrets=_build_secret_list(),
+)
+def run_eval_many(eval_args: list[str]) -> str:
+    return _run_eval_many(eval_args)
+
+
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description="Launch one of the existing training entrypoints on Modal.",
     )
-    parser.add_argument("trainer", choices=("sft", "ipo", "rloo", "eval"))
+    parser.add_argument("trainer", choices=("sft", "ipo", "rloo", "eval", "eval_many"))
     parser.add_argument(
         "trainer_args",
         nargs=argparse.REMAINDER,
@@ -220,13 +284,19 @@ def main(*raw_args: str) -> None:
     if trainer_args[:1] == ["--"]:
         trainer_args = trainer_args[1:]
 
-    if args.trainer == "sft":
-        result = run_sft.remote(trainer_args)
-    elif args.trainer == "ipo":
-        result = run_ipo.remote(trainer_args)
-    elif args.trainer == "eval":
-        result = run_eval.remote(trainer_args)
+    fn = {"sft": run_sft, "ipo": run_ipo, "eval": run_eval, "eval_many": run_eval_many,
+          "rloo": run_rloo}[args.trainer]
+
+    if os.environ.get("MODAL_DETACH", "0") == "1":
+        # .remote() ties the call to this local process: when the laptop slept
+        # mid-run, Modal cancelled the input. A spawned call runs independently
+        # of the client, so a sleep/disconnect only stops the local log stream.
+        call = fn.spawn(trainer_args)
+        print(f"Spawned {args.trainer} run, function call id: {call.object_id}", flush=True)
+        print("If this terminal disconnects, the run keeps going; follow it with "
+              "`modal app logs <app-id>` or the Modal dashboard.", flush=True)
+        result = call.get()  # keep streaming logs while connected
     else:
-        result = run_rloo.remote(trainer_args)
+        result = fn.remote(trainer_args)
 
     print(result)
