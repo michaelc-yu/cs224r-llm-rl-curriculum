@@ -27,6 +27,7 @@ import numpy as np
 from rloo_trainer.sampling_worker import SamplingWorker
 from rloo_trainer.rloo_update_worker import RLOOUpdateWorker
 from rloo_trainer.rloo_dataset import get_dataloaders
+from curriculum.curriculum_sampler import CurriculumSampler
 import wandb
 from argparse import ArgumentParser
 import uuid
@@ -68,6 +69,12 @@ class RLOOTrainer:
         max_table_rows=20,
         save_every_n_steps=-1,
         save_dir='checkpoints/rloo_checkpoints',
+        curriculum='none',
+        curriculum_path=os.path.join(PROJECT_ROOT, 'curriculum', 'difficulty_train.json'),
+        curriculum_ema_alpha=0.25,
+        curriculum_floor=0.05,
+        curriculum_seed=0,
+        seed=None,
     ):
         self.model_name = model_name
         self.ref_model_name = self.model_name if ref_model_name is None else ref_model_name
@@ -102,13 +109,29 @@ class RLOOTrainer:
         self.max_table_rows = max_table_rows
         self.save_every_n_steps = save_every_n_steps
         self.save_dir = save_dir
-        
+        # Curriculum: 'none' keeps the shuffled DataLoader; 'adaptive', 'fixed' or
+        # 'uniform' pick each step's prompts with a CurriculumSampler instead.
+        self.curriculum = curriculum
+        self.curriculum_path = curriculum_path
+        self.curriculum_ema_alpha = curriculum_ema_alpha
+        self.curriculum_floor = curriculum_floor
+        self.curriculum_seed = curriculum_seed
+        # seed=None keeps the old behavior (unseeded DataLoader shuffle, vLLM's default
+        # seed). An int seeds Python/NumPy/torch, the DataLoader shuffle and vLLM
+        # sampling, so runs with different seeds differ in prompt order and rollouts.
+        self.seed = seed
+        if seed is not None:
+            random.seed(seed)
+            np.random.seed(seed)
+            torch.manual_seed(seed)
+
         # DataLoader yields prompts + ground-truth metadata only.
         dataloaders = get_dataloaders(
             self.dataset_name, 
             splits=['train', 'test'], 
             batch_size=self.batch_size, 
             num_proc=4,
+            seed=seed,
         )
         self.train_dataloader, self.test_dataloader = dataloaders['train'], dataloaders['test']
         
@@ -120,6 +143,21 @@ class RLOOTrainer:
 
         self.wandb = wandb.init(project=self.wandb_project, name=self.wandb_name)
         self.wandb.config.update(vars(self))
+
+        # Built after wandb.config.update so the sampler object is not logged as config.
+        self.curriculum_sampler = None
+        if self.curriculum != 'none':
+            self.curriculum_sampler = CurriculumSampler(
+                self.curriculum_path,
+                mode=self.curriculum,
+                num_training_steps=self.num_training_steps,
+                ema_alpha=self.curriculum_ema_alpha,
+                floor=self.curriculum_floor,
+                seed=self.curriculum_seed,
+            )
+            # Row indices in the difficulty file must line up with the train split.
+            self.curriculum_sampler.check_dataset(self.train_dataloader.dataset)
+            print(f"Curriculum '{self.curriculum}' over buckets {self.curriculum_sampler.bucket_names}")
 
     def _create_sampling_worker(self, model_path):
         """Create a new sampling worker, killing any existing update worker first."""
@@ -139,7 +177,8 @@ class RLOOTrainer:
             top_k=self.top_k,
             min_p=self.min_p,
             max_tokens=self.max_tokens,
-            group_size=self.group_size
+            group_size=self.group_size,
+            seed=self.seed,
         )
         ray.get(self.sampling_worker.load_checkpoint.remote())
         return self.sampling_worker
@@ -235,146 +274,175 @@ class RLOOTrainer:
             "sample_log_probs": np.array(all_sample_log_probs_flattened, dtype=np.float32),
         }
 
+    def _iter_batches(self):
+        """Yield (epoch, train_iter, batch) until `num_training_steps` batches.
+
+        Without a curriculum this walks the shuffled DataLoader epoch by epoch, as
+        before. With one, each batch's prompts are chosen by the sampler, and the
+        batch also carries their dataset row indices under 'indices' so the sampler
+        can be updated with their rewards.
+        """
+        if self.curriculum_sampler is None:
+            step = 0
+            for epoch in range(self.num_epochs):
+                for train_iter, batch in enumerate(self.train_dataloader):
+                    if step == self.num_training_steps:
+                        return
+                    yield epoch, train_iter, batch
+                    step += 1
+            return
+
+        dataset = self.train_dataloader.dataset
+        for step in range(self.num_training_steps):
+            indices = self.curriculum_sampler.sample(self.batch_size, step)
+            batch = dataset.collate_fn([dataset[i] for i in indices])
+            batch['indices'] = indices
+            yield 0, step, batch
+
     def train(self):
         """Run online RLOO training for `num_training_steps` updates."""
         last_checkpoint_dir = None
         global_step = 0
-        for epoch in range(self.num_epochs):
-            if global_step > 0 and global_step == self.num_training_steps: break
-            for train_iter, batch in enumerate(self.train_dataloader):
-                if global_step > 0 and global_step == self.num_training_steps: break
-                # 1) Sample `group_size` responses per prompt with current policy.
-                ### SAMPLE ###
-                print(f"Sampling from model, Epoch {epoch}, Global Step {global_step}")
-                model_path = self.model_name if last_checkpoint_dir is None else os.path.join(last_checkpoint_dir, "model")
+        for epoch, train_iter, batch in self._iter_batches():
+            # 1) Sample `group_size` responses per prompt with current policy.
+            ### SAMPLE ###
+            print(f"Sampling from model, Epoch {epoch}, Global Step {global_step}")
+            model_path = self.model_name if last_checkpoint_dir is None else os.path.join(last_checkpoint_dir, "model")
+            
+            self._create_sampling_worker(model_path)
+
+            all_prompts = batch['prompt']
+            all_ground_truth = batch['ground_truth']
+            assert len(all_prompts) == len(all_ground_truth) == self.batch_size, f"len(all_prompts) = {len(all_prompts)}, len(all_ground_truth) = {len(all_ground_truth)}, self.batch_size = {self.batch_size}"
+            all_responses, all_sample_log_probs = ray.get(self.sampling_worker.generate.remote(all_prompts))
+
+            assert len(all_responses) == self.batch_size, f"len(all_responses) = {len(all_responses)}, self.batch_size = {self.batch_size}"
+            assert len(all_sample_log_probs) == self.batch_size, f"len(all_sample_log_probs) = {len(all_sample_log_probs)}, self.batch_size = {self.batch_size}"
+            for i in range(self.batch_size):
+                assert len(all_responses[i]) == self.group_size, f"len(all_responses[i]) = {len(all_responses[i])}, self.group_size = {self.group_size}"
+                assert len(all_sample_log_probs[i]) == self.group_size, f"len(all_sample_log_probs[i]) = {len(all_sample_log_probs[i])}, self.group_size = {self.group_size}"
+                for j in range(self.group_size):
+                    assert isinstance(all_responses[i][j], str), f"all_responses[i][j] = {all_responses[i][j]}"
+                    assert isinstance(all_sample_log_probs[i][j], (float, np.floating, int, np.integer)), (
+                        f"all_sample_log_probs[i][j] = {all_sample_log_probs[i][j]}"
+                    )
+
+            print(f"Computing rewards, Epoch {epoch}, Global Step {global_step}")
+            
+            # 2) Score sampled responses against task ground truth.
+            ### COMPUTE REWARDS ###
+            all_rewards = []
+            for curr_responses, curr_ground_truth in zip(all_responses, all_ground_truth):
+                curr_rewards = []
+                for x in curr_responses:
+                    curr_rewards.append(compute_score(x, curr_ground_truth))
+                all_rewards.append(curr_rewards)
+            reward_mean = np.mean(all_rewards).item()
+            print('Reward Mean: ', reward_mean)
+
+            # Update per-bucket success estimates before the next step's sampling.
+            curriculum_metrics = {}
+            if self.curriculum_sampler is not None:
+                self.curriculum_sampler.update(batch['indices'], all_rewards)
+                curriculum_metrics = self.curriculum_sampler.metrics()
+
+            generation_table = self._build_generation_table(all_prompts, all_responses, all_rewards)
+
+            # 3) Convert sampled text/rewards into tokenized training arrays.
+            ### TOKENIZE BATCH ###
+            print(f"Tokenizing batch, Epoch {epoch}, Global Step {global_step}")
+
+            batch_to_tokenize = {
+                'prompt': all_prompts,
+                'response': all_responses,
+                'rewards': all_rewards,
+                'sample_log_probs': all_sample_log_probs,
+            }
+
+            tokenized_batch = self.tokenize_batch(batch_to_tokenize)
+
+            # 4) Spin up update worker with latest checkpoint state.
+            ### LOAD MODEL FOR TRAINING ###
+            print(f"Loading model for Training, Epoch {epoch}, Global Step {global_step}")
+            model_path = self.model_name if last_checkpoint_dir is None else os.path.join(last_checkpoint_dir, "model")
+            optimizer_path = None if last_checkpoint_dir is None else os.path.join(last_checkpoint_dir, "optimizer.pt")
+            scheduler_path = None if last_checkpoint_dir is None else os.path.join(last_checkpoint_dir, "scheduler.pt")
+            
+            self._create_update_worker(model_path, optimizer_path, scheduler_path)
+
+            # 5) Apply one policy update (with optional grad accumulation).
+            ### UPDATE ###
+            print(f"Updating model, Epoch {epoch}, Global Step {global_step}")
+            all_metrics = ray.get(self.update_worker.update_gradient_accumulation.remote(
+                input_ids=tokenized_batch["input_ids"],
+                attention_mask=tokenized_batch["attention_mask"],
+                is_response_token=tokenized_batch["is_response_token"],
+                rewards=tokenized_batch["rewards"],
+                sample_log_probs=tokenized_batch["sample_log_probs"],
+            ))
+
+            print(f"Saving checkpoint, Epoch {epoch}, Global Step {global_step}")
+            if self.save_every_n_steps > 0 and global_step % self.save_every_n_steps == 0:
+                # save checkpoint to save_dir to load for evaluation + sampling
+                save_dir = os.path.join(self.save_dir, self.wandb_project, self.wandb_name, f"epoch_{epoch}_step_{global_step}")
+            else:
+                # save checkpoint to tmp_dir to load for sampling
+                save_dir = os.path.join(self.save_dir, self.wandb_project, self.wandb_name, f"latest_checkpoint")
+            if os.path.exists(save_dir):
+                shutil.rmtree(save_dir)
+            os.makedirs(save_dir, exist_ok=True)
                 
-                self._create_sampling_worker(model_path)
+            save_model_path = os.path.join(save_dir, "model")
+            save_optimizer_path = os.path.join(save_dir, "optimizer.pt")
+            save_scheduler_path = os.path.join(save_dir, "scheduler.pt")
+            ray.get(self.update_worker.update_checkpoint_paths.remote(
+                model_path=save_model_path,
+                optimizer_path=save_optimizer_path,
+                scheduler_path=save_scheduler_path,
+                load_checkpoint=False
+            ))
+            ray.get(self.update_worker.save_checkpoint.remote())
+            last_checkpoint_dir = save_dir
 
-                all_prompts = batch['prompt']
-                all_ground_truth = batch['ground_truth']
-                assert len(all_prompts) == len(all_ground_truth) == self.batch_size, f"len(all_prompts) = {len(all_prompts)}, len(all_ground_truth) = {len(all_ground_truth)}, self.batch_size = {self.batch_size}"
-                all_responses, all_sample_log_probs = ray.get(self.sampling_worker.generate.remote(all_prompts))
-
-                assert len(all_responses) == self.batch_size, f"len(all_responses) = {len(all_responses)}, self.batch_size = {self.batch_size}"
-                assert len(all_sample_log_probs) == self.batch_size, f"len(all_sample_log_probs) = {len(all_sample_log_probs)}, self.batch_size = {self.batch_size}"
-                for i in range(self.batch_size):
-                    assert len(all_responses[i]) == self.group_size, f"len(all_responses[i]) = {len(all_responses[i])}, self.group_size = {self.group_size}"
-                    assert len(all_sample_log_probs[i]) == self.group_size, f"len(all_sample_log_probs[i]) = {len(all_sample_log_probs[i])}, self.group_size = {self.group_size}"
-                    for j in range(self.group_size):
-                        assert isinstance(all_responses[i][j], str), f"all_responses[i][j] = {all_responses[i][j]}"
-                        assert isinstance(all_sample_log_probs[i][j], (float, np.floating, int, np.integer)), (
-                            f"all_sample_log_probs[i][j] = {all_sample_log_probs[i][j]}"
-                        )
-
-                print(f"Computing rewards, Epoch {epoch}, Global Step {global_step}")
-                
-                # 2) Score sampled responses against task ground truth.
-                ### COMPUTE REWARDS ###
-                all_rewards = []
-                for curr_responses, curr_ground_truth in zip(all_responses, all_ground_truth):
-                    curr_rewards = []
-                    for x in curr_responses:
-                        curr_rewards.append(compute_score(x, curr_ground_truth))
-                    all_rewards.append(curr_rewards)
-                reward_mean = np.mean(all_rewards).item()
-                print('Reward Mean: ', reward_mean)
-
-                generation_table = self._build_generation_table(all_prompts, all_responses, all_rewards)
-
-                # 3) Convert sampled text/rewards into tokenized training arrays.
-                ### TOKENIZE BATCH ###
-                print(f"Tokenizing batch, Epoch {epoch}, Global Step {global_step}")
-
-                batch_to_tokenize = {
-                    'prompt': all_prompts,
-                    'response': all_responses,
-                    'rewards': all_rewards,
-                    'sample_log_probs': all_sample_log_probs,
-                }
-
-                tokenized_batch = self.tokenize_batch(batch_to_tokenize)
-
-                # 4) Spin up update worker with latest checkpoint state.
-                ### LOAD MODEL FOR TRAINING ###
-                print(f"Loading model for Training, Epoch {epoch}, Global Step {global_step}")
-                model_path = self.model_name if last_checkpoint_dir is None else os.path.join(last_checkpoint_dir, "model")
-                optimizer_path = None if last_checkpoint_dir is None else os.path.join(last_checkpoint_dir, "optimizer.pt")
-                scheduler_path = None if last_checkpoint_dir is None else os.path.join(last_checkpoint_dir, "scheduler.pt")
-                
-                self._create_update_worker(model_path, optimizer_path, scheduler_path)
-
-                # 5) Apply one policy update (with optional grad accumulation).
-                ### UPDATE ###
-                print(f"Updating model, Epoch {epoch}, Global Step {global_step}")
-                all_metrics = ray.get(self.update_worker.update_gradient_accumulation.remote(
-                    input_ids=tokenized_batch["input_ids"],
-                    attention_mask=tokenized_batch["attention_mask"],
-                    is_response_token=tokenized_batch["is_response_token"],
-                    rewards=tokenized_batch["rewards"],
-                    sample_log_probs=tokenized_batch["sample_log_probs"],
-                ))
-
-                print(f"Saving checkpoint, Epoch {epoch}, Global Step {global_step}")
-                if self.save_every_n_steps > 0 and global_step % self.save_every_n_steps == 0:
-                    # save checkpoint to save_dir to load for evaluation + sampling
-                    save_dir = os.path.join(self.save_dir, self.wandb_project, self.wandb_name, f"epoch_{epoch}_step_{global_step}")
-                else:
-                    # save checkpoint to tmp_dir to load for sampling
-                    save_dir = os.path.join(self.save_dir, self.wandb_project, self.wandb_name, f"latest_checkpoint")
-                if os.path.exists(save_dir):
-                    shutil.rmtree(save_dir)
-                os.makedirs(save_dir, exist_ok=True)
-                    
-                save_model_path = os.path.join(save_dir, "model")
-                save_optimizer_path = os.path.join(save_dir, "optimizer.pt")
-                save_scheduler_path = os.path.join(save_dir, "scheduler.pt")
-                ray.get(self.update_worker.update_checkpoint_paths.remote(
-                    model_path=save_model_path,
-                    optimizer_path=save_optimizer_path,
-                    scheduler_path=save_scheduler_path,
-                    load_checkpoint=False
-                ))
-                ray.get(self.update_worker.save_checkpoint.remote())
-                last_checkpoint_dir = save_dir
-
-                print("-" * 100)
-                print(f"Epoch {epoch}, Global Step {global_step}")
-                scientific_metric_names = {
-                    "lr",
-                    "kl_loss",
-                    "weight_mse",
-                    "weight_max_abs_diff",
-                    "weight_nonzero_diff_ratio",
-                    "weight_changed_tensor_ratio",
-                }
-                for metric_name, metric_value in all_metrics.items():
-                    if isinstance(metric_value, (float, np.floating)):
-                        metric_value_float = float(metric_value)
-                        if (
-                            metric_name in scientific_metric_names
-                            or (0 < abs(metric_value_float) < 1e-4)
-                        ):
-                            print(f"{metric_name}: {metric_value_float:.6e}")
-                        else:
-                            print(f"{metric_name}: {metric_value_float:.4f}")
+            print("-" * 100)
+            print(f"Epoch {epoch}, Global Step {global_step}")
+            scientific_metric_names = {
+                "lr",
+                "kl_loss",
+                "weight_mse",
+                "weight_max_abs_diff",
+                "weight_nonzero_diff_ratio",
+                "weight_changed_tensor_ratio",
+            }
+            for metric_name, metric_value in all_metrics.items():
+                if isinstance(metric_value, (float, np.floating)):
+                    metric_value_float = float(metric_value)
+                    if (
+                        metric_name in scientific_metric_names
+                        or (0 < abs(metric_value_float) < 1e-4)
+                    ):
+                        print(f"{metric_name}: {metric_value_float:.6e}")
                     else:
-                        print(f"{metric_name}: {metric_value}")
-                print("-" * 100)
+                        print(f"{metric_name}: {metric_value_float:.4f}")
+                else:
+                    print(f"{metric_name}: {metric_value}")
+            print("-" * 100)
 
-                metrics_logged = {'train/'+ k: v for k, v in all_metrics.items()}
+            metrics_logged = {'train/'+ k: v for k, v in all_metrics.items()}
 
-                log_dict = {
-                    "train/epoch": epoch,
-                    "train/train_iter": train_iter,
-                    "train/global_step": global_step,
-                    "sampling/reward_mean": reward_mean,
-                    **metrics_logged,
-                }
-                if generation_table is not None:
-                    log_dict["samples/generations"] = generation_table
+            log_dict = {
+                "train/epoch": epoch,
+                "train/train_iter": train_iter,
+                "train/global_step": global_step,
+                "sampling/reward_mean": reward_mean,
+                **metrics_logged,
+                **curriculum_metrics,
+            }
+            if generation_table is not None:
+                log_dict["samples/generations"] = generation_table
 
-                self.wandb.log(log_dict, step=global_step)
-                global_step += 1
+            self.wandb.log(log_dict, step=global_step)
+            global_step += 1
         
         if self.sampling_worker is not None:
             ray.kill(self.sampling_worker)
@@ -419,6 +487,16 @@ if __name__ == "__main__":
     parser.add_argument('--max_table_rows', type=int, default=20)
     parser.add_argument('--save_every_n_steps', type=int, default=-1) # -1 means don't save every n steps
     parser.add_argument('--save_dir', type=str, default='checkpoints/rloo_checkpoints')
+    parser.add_argument('--curriculum', type=str, default='none',
+                        choices=['none', 'adaptive', 'fixed', 'uniform'],
+                        help="prompt selection: 'none' = shuffled DataLoader (baseline)")
+    parser.add_argument('--curriculum_path', type=str,
+                        default=os.path.join(PROJECT_ROOT, 'curriculum', 'difficulty_train.json'))
+    parser.add_argument('--curriculum_ema_alpha', type=float, default=0.25)
+    parser.add_argument('--curriculum_floor', type=float, default=0.05)
+    parser.add_argument('--curriculum_seed', type=int, default=0)
+    parser.add_argument('--seed', type=int, default=None,
+                        help='seeds the DataLoader shuffle and vLLM sampling; unset = unseeded (old runs)')
     args = parser.parse_args()
     if args.enable_chunked_prefill and args.disable_chunked_prefill:
         raise ValueError("Cannot set both --enable_chunked_prefill and --disable_chunked_prefill.")

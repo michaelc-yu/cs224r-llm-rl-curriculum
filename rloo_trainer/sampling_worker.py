@@ -26,7 +26,8 @@ class SamplingWorker:
         top_k=20,
         min_p=0.0,
         max_tokens=1024,
-        group_size=16
+        group_size=16,
+        seed=None,
     ):
         self.model_path = model_path
         self.max_model_len = max_model_len
@@ -40,6 +41,7 @@ class SamplingWorker:
         self.min_p = min_p
         self.max_tokens = max_tokens
         self.group_size = group_size
+        self.seed = seed
 
     def load_checkpoint(self):
         """(Re)load tokenizer + vLLM engine for current model path."""
@@ -72,6 +74,8 @@ class SamplingWorker:
         }
         if effective_max_model_len is not None:
             llm_kwargs["max_model_len"] = effective_max_model_len
+        if self.seed is not None:
+            llm_kwargs["seed"] = self.seed
 
         self.llm = LLM(**llm_kwargs)
         self.sampling_params = SamplingParams(

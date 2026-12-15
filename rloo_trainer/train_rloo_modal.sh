@@ -92,6 +92,25 @@ command=(
     --min_p "$min_p"
 )
 
+# Curriculum (curriculum/curriculum_sampler.py). Unset or "none" = baseline DataLoader,
+# and no extra flags are passed, so baseline launches are unchanged.
+#   export CURRICULUM=adaptive|fixed|uniform
+#   optional: CURRICULUM_EMA_ALPHA (0.25), CURRICULUM_FLOOR (0.05), CURRICULUM_SEED (0)
+curriculum="${CURRICULUM:-none}"
+if [[ "$curriculum" != "none" ]]; then
+    command+=(
+        --curriculum "$curriculum"
+        --curriculum_ema_alpha "${CURRICULUM_EMA_ALPHA:-0.25}"
+        --curriculum_floor "${CURRICULUM_FLOOR:-0.05}"
+        --curriculum_seed "${CURRICULUM_SEED:-0}"
+    )
+fi
+
+# SEED (unset = unseeded, like the original runs) seeds the prompt order and vLLM sampling.
+if [[ -n "${SEED:-}" ]]; then
+    command+=(--seed "$SEED")
+fi
+
 printf 'Executing command: '
 printf '%q ' "${command[@]}"
 printf '\n'

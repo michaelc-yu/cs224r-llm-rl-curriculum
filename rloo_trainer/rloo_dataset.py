@@ -37,10 +37,18 @@ class RLOODataset(Dataset):
         return {'prompt': prompts, 'ground_truth': ground_truths}
 
 
-def get_dataloaders(dataset_name, splits=['train', 'test'], batch_size=16, num_proc=4):
-    """Create split->DataLoader dict for online RL sampling."""
+def get_dataloaders(dataset_name, splits=['train', 'test'], batch_size=16, num_proc=4, seed=None):
+    """Create split->DataLoader dict for online RL sampling.
+
+    seed: if set, the shuffle order comes from a seeded generator (reproducible);
+    if None it comes from torch's global RNG, as before.
+    """
     dataloaders = {}
     for split in splits:
+        generator = None
+        if seed is not None:
+            generator = torch.Generator()
+            generator.manual_seed(seed)
         dataset = RLOODataset(
             dataset_name=dataset_name,
             split=split,
@@ -54,6 +62,7 @@ def get_dataloaders(dataset_name, splits=['train', 'test'], batch_size=16, num_p
             collate_fn=dataset.collate_fn,
             num_workers=num_proc,
             pin_memory=True,
-            drop_last=True
+            drop_last=True,
+            generator=generator,
         )
     return dataloaders
