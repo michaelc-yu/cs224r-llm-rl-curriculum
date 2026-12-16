@@ -1,0 +1,530 @@
+\documentclass[10pt]{article}
+
+% ---------------------------------------------------------------------------
+% Short-paper layout in the style of NeurIPS/ICLR workshop papers.
+% Compiles with pdflatex + bibtex (latexmk -pdf report.tex), locally or on Overleaf.
+% Figures are made by report/make_figures.py.
+% ---------------------------------------------------------------------------
+\usepackage[letterpaper, textwidth=5.5in, textheight=9in, top=1in, headsep=0in]{geometry}
+\usepackage[T1]{fontenc}
+\usepackage{times}
+\usepackage[utf8]{inputenc}
+\usepackage{microtype}
+\usepackage{amsmath, amssymb}
+\usepackage{booktabs}
+\usepackage{graphicx}
+\usepackage{xcolor}
+\usepackage[numbers, sort&compress]{natbib}
+\usepackage[hidelinks]{hyperref}
+\usepackage{caption}
+\usepackage{subcaption}
+\usepackage{enumitem}
+\usepackage{multirow}
+
+\graphicspath{{figures/}}
+\captionsetup{font=small, labelfont=bf}
+\setlist{itemsep=1pt, topsep=3pt}
+\setlength{\parskip}{3pt}
+\setlength{\parindent}{0pt}
+% Tighter run-in paragraph headings than the article default.
+\makeatletter
+\renewcommand\paragraph{\@startsection{paragraph}{4}{\z@}{1.2ex \@plus .5ex \@minus .2ex}{-1em}{\normalfont\normalsize\bfseries}}
+\makeatother
+
+\newcommand{\passk}[1]{pass@#1}
+\newcommand{\figref}[1]{Figure~\ref{#1}}
+\newcommand{\tabref}[1]{Table~\ref{#1}}
+\newcommand{\secref}[1]{Section~\ref{#1}}
+
+\title{\Large\bf An Adaptive Difficulty Curriculum for RLOO on Countdown}
+
+\author{Michael Yu}
+
+\date{}
+
+\begin{document}
+\maketitle
+
+% ===========================================================================
+\begin{abstract}
+I implement a three-stage post-training pipeline for a 0.5B-parameter language model on
+Countdown, an arithmetic reasoning task with a programmatic verifier: supervised
+fine-tuning (SFT), Identity Preference Optimization (IPO), and REINFORCE Leave-One-Out
+(RLOO). Starting from the same SFT model, IPO gives a modest gain, while RLOO roughly
+doubles accuracy. During RLOO training, however, a large fraction of prompt groups receive
+the same reward for every sample and therefore contribute no gradient. To reduce this
+waste, I propose an adaptive curriculum that buckets training problems by an exact,
+solver-derived difficulty score and favors the buckets where the policy currently succeeds
+about half the time. The curriculum substantially reduces zero-signal groups and reaches
+95\% of the baseline's final
+accuracy in roughly 40\% fewer updates. By the end of training the baseline
+catches up on pass@1, but the curriculum still does better on pass@16. A fixed easy-to-hard schedule over the same buckets
+performs worse than the baseline, which suggests that adaptivity, rather than difficulty
+ordering, is the useful ingredient.
+\end{abstract}
+
+% ===========================================================================
+\section{Introduction}
+
+Reinforcement learning from verifiable rewards has become a standard way to improve the
+reasoning of language models after supervised fine-tuning. Group-based policy-gradient
+methods such as RLOO \cite{kool2019buy, ahmadian2024back} and GRPO \cite{shao2024deepseekmath}
+draw several responses per prompt and use the rewards of the other responses in the group as
+a baseline.
+This design has a blind spot: when every response in a group earns the same reward, all
+advantages are zero and the group contributes nothing to the gradient, even though
+generating it was the most expensive part of the training step. Prompts that are far too
+easy or far too hard for the current policy are pure overhead.
+
+This report has two parts. First, I implement and compare the three standard
+post-training stages (SFT, IPO \cite{azar2024ipo}, and RLOO) on the Countdown task with
+Qwen2.5-0.5B \cite{qwen2025qwen25}, under one evaluation protocol. Second, motivated by the
+wasted groups observed in RLOO, I build an \emph{adaptive curriculum} that, at each step,
+steers the next training batch toward difficulty buckets the policy currently solves
+about half the time.
+
+\paragraph{Contributions.}
+\begin{itemize}
+  \item Implementations of the SFT, IPO, and RLOO training updates, and an evaluation of all
+        three from a common SFT starting point (\secref{sec:core}). RLOO doubles \passk{1}; IPO
+        helps \passk{1} but not \passk{16}.
+  \item An exact, offline difficulty scorer for Countdown that enumerates every distinct
+        solution (up to reordering and regrouping of terms) of each of 490k training
+        problems, and buckets problems by the hardest operation their simplest solution needs
+        (\secref{sec:difficulty}).
+  \item An adaptive bucket sampler with exponential-moving-average success estimates,
+        $p(1-p)$ weighting, and an exploration floor, plus a fixed easy-to-hard ablation on
+        the same buckets (\secref{sec:sampler}).
+  \item An evaluation on the 50-problem test set (two training runs per method) and on a
+        500-problem held-out set at every 10th checkpoint, showing that the adaptive
+        curriculum cuts zero-signal groups by 40\%, learns about 40\% faster, and ends with
+        higher \passk{16}, while a fixed schedule hurts (\secref{sec:curriculum-results}).
+\end{itemize}
+
+% ===========================================================================
+\section{Related Work}
+
+\paragraph{Preference and policy-gradient post-training.}
+DPO \cite{rafailov2023dpo} optimizes a policy directly on preference pairs using a binary
+cross-entropy objective. IPO \cite{azar2024ipo} replaces DPO's log-sigmoid loss with a
+squared loss that regresses the implicit preference margin to a fixed target, mitigating
+overfitting under deterministic preferences. REINFORCE \cite{williams1992reinforce} with a
+leave-one-out baseline (RLOO) \cite{kool2019buy} was shown by \citet{ahmadian2024back} to
+achieve competitive, and in their experiments often better, alignment performance than PPO
+at lower computational cost. GRPO \cite{shao2024deepseekmath} uses a related group-relative
+baseline, additionally normalizing advantages by the standard deviation of group rewards.
+
+\paragraph{Curricula and prompt selection.}
+Curriculum learning \cite{bengio2009curriculum} orders training data from easy to hard,
+and was shown to speed up convergence and improve generalization.
+Teacher-student curriculum learning \cite{matiisen2019tscl} and prioritized level replay
+\cite{jiang2021plr} instead choose tasks adaptively from the learner's recent progress or
+value-loss signals. For LLM reasoning, DAPO's dynamic sampling \cite{yu2025dapo}
+\emph{filters out} prompt groups whose responses are all correct or all wrong after
+generating them and resamples until the batch is full. My sampler aims at the same signal
+but avoids generating such groups in the first place by predicting which kinds of
+problems will produce them.
+
+\paragraph{Countdown.} Countdown has been used to study search in language
+\cite{gandhi2024stream} and the behaviors, such as backtracking and verification, that
+make RL on reasoning effective \cite{gandhi2025cognitive}. The SFT data used here comes from
+the latter work.
+
+% ===========================================================================
+\section{Setup}
+\label{sec:setup}
+
+\paragraph{Task and reward.} Each Countdown problem gives three or four integers and a
+target; the model must write an arithmetic expression, inside \texttt{<answer>} tags, that
+uses every number exactly once and evaluates to the target. A rule-based verifier assigns
+reward $1.0$ to a correct expression, $0.1$ to a well-formed but wrong one, and $0$ when no
+answer can be extracted. In practice, a reward of 0 almost always means a response cut off
+at the 1024-token generation limit.
+
+\paragraph{Model and data.} All models start from Qwen2.5-0.5B \cite{qwen2025qwen25}.
+SFT uses reasoning traces from \citet{gandhi2025cognitive}; IPO uses a Countdown preference
+dataset of (prompt, chosen, rejected) triples; RLOO uses the 490,314-problem Countdown
+training split with the verifier as reward.
+
+\paragraph{Evaluation.} Every model is evaluated on the same 50 held-out test problems with
+16 samples each (temperature 0.6, top-$p$ 0.95, top-$k$ 20, \texttt{max\_tokens} 1024) using
+vLLM \cite{kwon2023vllm}. I report \passk{k} with the unbiased estimator of
+\citet{chen2021codex}, counting a sample as correct only if its reward is 1.0. Each RLOO
+variant is trained twice (two independent runs), and its per-problem rates are averaged over
+the two runs. Differences between methods are reported with a paired bootstrap over problems
+(10{,}000 resamples, 95\% intervals).
+
+\paragraph{Held-out set.} The official test split has only 50 problems, which gives
+intervals of about $\pm5$ points. I therefore also evaluate on 500 problems drawn at random
+(with a fixed seed) from the training split, after removing any problem identical to a
+test problem; its difficulty mix matches the training data. An RLOO run samples 12,800 of
+the 490k training problems, so about 2.6\% of the held-out problems (roughly 13) were seen
+by any one run. These could not be removed, because most runs were unseeded and did not log
+which prompts they drew. On this set I evaluate every
+saved RLOO checkpoint (every 10 updates) with the same sampling settings.
+
+% ===========================================================================
+\section{Methods}
+
+\subsection{SFT}
+SFT minimizes the token-level cross-entropy on response tokens only (prompt tokens are
+masked out). I train for 6 epochs with learning rate $5\times10^{-5}$, AdamW, and a cosine
+schedule with 5\% warmup. The resulting model matches the course-provided SFT checkpoint
+(\figref{fig:passk}) and is the starting point and the reference model for both IPO and
+RLOO.
+
+\subsection{IPO}
+For a prompt $x$ with chosen response $y_w$ and rejected response $y_l$, IPO minimizes
+\begin{equation}
+  \Big(h - \frac{1}{2\beta}\Big)^2, \qquad
+  h = \log\frac{\pi_\theta(y_w\mid x)}{\pi_{\mathrm{ref}}(y_w\mid x)} -
+      \log\frac{\pi_\theta(y_l\mid x)}{\pi_{\mathrm{ref}}(y_l\mid x)},
+\end{equation}
+with sequence log-probabilities summed over response tokens and $\pi_{\mathrm{ref}}$ the
+frozen SFT model. This regresses the margin to $1/(2\beta)=5$ nats at
+$\beta=0.1$. I train one epoch at learning rate $5\times10^{-6}$.
+
+\subsection{RLOO}
+For each of $B=128$ prompts per step I sample $k=8$ responses at temperature 1.0 and score
+them with the verifier. The advantage of response $i$ is its reward minus the mean reward
+of the other $k-1$ responses to the same prompt:
+\begin{equation}
+  A_i = r_i - \frac{1}{k-1}\sum_{j\ne i} r_j .
+\end{equation}
+The loss for a batch is
+\begin{equation}
+  \mathcal{L}(\theta) = -\frac{1}{Bk}\sum_{i} \rho_i\, A_i \log \pi_\theta(y_i \mid x_i)
+  \;-\; \lambda_H\, \bar{H}(\pi_\theta) \;+\; \lambda_{\mathrm{KL}}\, \widehat{\mathrm{KL}}(\pi_\theta \,\|\, \pi_{\mathrm{ref}}),
+\end{equation}
+where $\log\pi_\theta(y_i\mid x_i)$ is summed over response tokens, $\bar{H}$ is the mean
+per-token entropy, and $\widehat{\mathrm{KL}}$ is the per-token ``k3'' estimator
+$e^{d}-d-1$ with $d=\log\pi_{\mathrm{ref}}-\log\pi_\theta$ \cite{schulman2020kl}. The factor
+$\rho_i=\min(\pi_\theta(y_i)/\pi_{\mathrm{sample}}(y_i),\,2)$ is a capped sequence-level
+importance weight that corrects for numerical differences between the vLLM sampler and
+the training model. I use $\lambda_H=\lambda_{\mathrm{KL}}=10^{-3}$, learning rate
+$10^{-5}$ (constant, AdamW), and 100 steps, so 1,024 rollouts per step. Each step is one
+gradient update accumulated over the 128 groups. A run takes about 3.4 hours on one
+H100. A 50-step learning-rate sweep (\secref{sec:sweeps}) selected $10^{-5}$.
+
+A group whose eight rewards are identical has $A_i=0$ for every member. The fraction of
+such \emph{zero-signal groups} is the quantity the curriculum targets.
+
+\subsection{Difficulty scoring}
+\label{sec:difficulty}
+I score every training problem offline with an exact solver. It enumerates all
+expression trees over the given numbers using exact rational arithmetic, and it counts
+two solutions as the same when one can be turned into the other by reordering or regrouping
+terms within a chain of $+/-$ or of $\times/\div$ (e.g.\ $a+b=b+a$, $a-(b-c)=a-b+c$,
+$a/(b/c)=ac/b$), or by swapping two equal input numbers. It does this by reducing each expression to a
+canonical form: sums become sorted multisets of signed terms, and products become sorted
+multisets of factors with exponent $\pm1$. From the set of solutions I take the
+\emph{operation level}: the hardest operation that the problem's simplest solution needs
+(only $+/-$, needs $\times$, or needs $\div$). Together with the count of numbers (3 or 4)
+this gives six buckets.
+
+The obvious alternative, the number of distinct solutions, turned out to be a poor
+difficulty signal. After deduplication, 96\% of 3-number and 71\% of 4-number problems
+have exactly one solution, so the count barely varies. On the 50 test problems, ``solvable
+with $+/-$ only'' correlates $+0.66$ with SFT success and $+0.77$ with RLOO success (mean of
+the two runs), whereas solution count correlates only $-0.20$ and $-0.15$. The training split is 35\% / 6\% / 8\% (3 numbers:
+$+/-$, $\times$, $\div$) and 18\% / 12\% / 21\% (4 numbers).
+
+\subsection{Adaptive curriculum sampler}
+\label{sec:sampler}
+The sampler replaces the shuffled data loader. It keeps a success estimate $p_b$ for each
+bucket $b$, initialized to $0.5$. Each step:
+\begin{enumerate}
+  \item Compute bucket weights $w_b \propto p_b(1-p_b)$ and mix in a floor:
+        $\pi_b = f + (1 - 6f)\, w_b / \sum_{b'} w_{b'}$, with $f=0.05$.
+  \item Draw bucket counts for the $B=128$ prompts from $\mathrm{Multinomial}(B, \pi)$ and take
+        prompts from each bucket without replacement (reshuffling a bucket once it is used up).
+  \item After generation, update every sampled bucket with its batch success rate $s_b$ (the
+        share of its responses with reward exactly 1.0):
+        $p_b \leftarrow (1-\alpha)\,p_b + \alpha\, s_b$, with $\alpha = 0.25$.
+\end{enumerate}
+The weight $p(1-p)$ is the variance of a single response's success. It peaks at $p=0.5$ and
+vanishes at 0 and 1, where groups are most likely to have no signal. Success is defined as
+reward exactly 1.0 because the 0.1 format reward would otherwise blur the estimate. The
+moving average lets the estimate follow a policy that changes during training. The floor
+keeps every bucket measured: without it, a bucket estimated at $p\approx0$ is never
+sampled again, so the sampler would not notice when it becomes learnable. The floor also
+keeps easy problems in the mix.
+
+\paragraph{Fixed easy-to-hard ablation.} To separate ``training in order of difficulty''
+from ``adapting to the policy'', the fixed schedule uses the same buckets and floor but
+ignores success rates. Buckets are ranked by SFT success on the 50 test problems ($3{+}/{-}$, $4{+}/{-}$, $3{\div}$,
+$3{\times}$, $4{\times}$, $4{\div}$), and the weights are a Gaussian window with a width of
+one rank, whose center moves linearly from the easiest bucket to the hardest over the 100
+steps.
+
+% ===========================================================================
+\section{Results}
+
+\subsection{SFT, IPO, and RLOO}
+\label{sec:core}
+
+\begin{figure}[t]
+  \centering
+  \begin{minipage}[c]{0.46\linewidth}
+    \centering
+    \includegraphics[width=\linewidth]{fig_passk.pdf}
+  \end{minipage}\hfill
+  \begin{minipage}[c]{0.52\linewidth}
+    \centering
+    \small
+    \setlength{\tabcolsep}{4pt}
+    \begin{tabular}{lccc}
+      \toprule
+      Model & \passk{1} & \passk{4} & \passk{16} \\
+      \midrule
+      Provided SFT & 0.296 & 0.605 & 0.720 \\
+      SFT (mine)   & 0.297 & 0.605 & 0.760 \\
+      IPO          & 0.364 & 0.652 & 0.740 \\
+      RLOO         & 0.626 & 0.767 & 0.800 \\
+      \midrule
+      \;+ adaptive curr. & \textbf{0.631} & \textbf{0.778} & \textbf{0.840} \\
+      \;+ fixed curr.    & 0.584 & 0.760 & 0.820 \\
+      \bottomrule
+    \end{tabular}
+  \end{minipage}
+  \caption{\textbf{Left:} \passk{k} on 50 test problems $\times$ 16 samples.
+  \textbf{Right:} the same numbers at $k\in\{1,4,16\}$. IPO and RLOO
+  start from my SFT model. RLOO rows are means over two training runs.}
+  \label{fig:passk}
+\end{figure}
+
+\figref{fig:passk} summarizes the core pipeline.
+
+\paragraph{SFT.} My SFT model reproduces the provided checkpoint (\passk{1} 0.297 vs.\ 0.296),
+which validates the training loop.
+
+\paragraph{IPO helps \passk{1} but not \passk{16}.} IPO raises \passk{1} by 7 points but does not
+improve \passk{16} (0.740 vs.\ 0.760 for SFT). This suggests that it makes the model more
+consistent on problems it could already solve rather than expanding the set of problems it can solve. The update is
+also small: the held-out IPO loss fell only from 25 to 22, and the mean margin reached 1.6
+nats against a target of 5 (preference accuracy 0.74). Samples with no extractable answer
+rose from 9\% to 14\%.
+
+\paragraph{RLOO doubles \passk{1}.} RLOO raises \passk{1} from 0.297 to 0.626 and \passk{16}
+from 0.760 to 0.800. Most of the gain turns sometimes solves into reliably solves;
+the smaller \passk{16} gain means a few new problems also become solvable, which is
+consistent with recent findings that RL mostly sharpens the base model's distribution
+\cite{yue2025does}. RLOO nearly eliminates wrong answers (61\% of samples under SFT vs.\
+11\%), but 27\% of its samples are cut off at the token limit mid-search with no answer.
+They are concentrated on hard problems: on those, the policy keeps searching instead of
+committing to a wrong answer. Since a truncated response earns 0 and a wrong answer 0.1,
+the reward does not directly favor truncation. On the 500-problem held-out set
+(\secref{sec:setup}) the ranking is the same: \passk{1} is 0.240 for SFT, 0.299 for IPO,
+and 0.571 for RLOO.
+
+\paragraph{Hyperparameter sweeps.}
+\label{sec:sweeps}
+In a 50-step RLOO learning-rate sweep, $3\times10^{-6}$ was stable but slow (+9 points of
+training reward vs.\ +25 at $10^{-5}$). $3\times10^{-5}$ was unstable: reward fell from 0.31
+to 0.15 within 10 steps, and the KL to the reference later spiked to 137 at step 40, with a
+gradient norm of 251. In an IPO sweep, higher learning rates ($10^{-5}$, $2\times10^{-5}$) and $\beta=0.5$
+diverged or did not improve the held-out margin; a 2-epoch run was cut off before it finished. The likely cause is the lack of gradient
+clipping, since summed log-probabilities over $\sim$1000 tokens gave median gradient norms
+around $1.5\times10^4$. IPO is therefore the best of the settings tried, not a fully tuned
+baseline.
+
+% ---------------------------------------------------------------------------
+\subsection{Adaptive curriculum}
+\label{sec:curriculum-results}
+
+\begin{table}[t]
+  \centering
+  \small
+  \setlength{\tabcolsep}{4.2pt}
+  \begin{tabular}{lccccc}
+    \toprule
+     & \multicolumn{2}{c}{\passk{1}} & \multicolumn{2}{c}{\passk{16}} & Truncated \\
+    \cmidrule(lr){2-3}\cmidrule(lr){4-5}
+    Method & mean & $\Delta$ vs.\ RLOO [95\% CI] & mean & $\Delta$ [95\% CI] & samples \\
+    \midrule
+    \multicolumn{6}{l}{\emph{50-problem test set; two training runs per method}} \\
+    RLOO             & 0.626 & --- & 0.800 & --- & 27\% \\
+    + adaptive curr. & 0.631 & $+0.5$ [$-4.4$, $+5.5$] & 0.840 & $+4.0$ [$0.0$, $+9.0$] & 26\% \\
+    + fixed curr.    & 0.584 & $-4.2$ [$-10.4$, $+1.8$] & 0.820 & $+2.0$ [$-2.0$, $+6.0$] & 31\% \\
+    \midrule
+    \multicolumn{6}{l}{\emph{500-problem held-out set; RLOO two runs, curricula one run}} \\
+    RLOO             & 0.571 & --- & 0.766 & --- & 31\% \\
+    + adaptive curr. & 0.581 & $+1.0$ [$-1.0$, $+2.9$] & \textbf{0.810} & $\mathbf{+4.4}$ [$+2.3$, $+6.5$] & 29\% \\
+    + fixed curr.    & 0.527 & $\mathbf{-4.4}$ [$-6.4$, $-2.3$] & 0.778 & $+1.2$ [$-1.2$, $+3.6$] & 32\% \\
+    \bottomrule
+  \end{tabular}
+  \caption{Final-checkpoint results. $\Delta$ is in points, from a paired bootstrap over
+  problems; it covers which problems were drawn, not training-seed noise. Bold: interval
+  excludes zero. \emph{Truncated}: share of samples with no extractable answer.}
+  \label{tab:curriculum}
+\end{table}
+
+\begin{figure}[t]
+  \centering
+  \includegraphics[width=\linewidth]{fig_checkpoints.pdf}
+  \caption{Accuracy over training on the 500-problem held-out set, evaluated every 10
+  updates (0 = the SFT model). Solid and dashed orange lines are the two baseline runs.
+  \textbf{Left:} the adaptive curriculum is ahead from about 20 updates on; the baseline
+  catches up by 100. The fixed schedule stalls near 0.51--0.53 after about 30 updates and
+  dips to 0.49 at 80--90 updates.
+  \textbf{Right:} the baselines' \passk{16} first drops below the SFT model's and takes
+  30--40 updates to recover; the adaptive curriculum's rises from the start.}
+  \label{fig:checkpoints}
+\end{figure}
+
+\begin{figure}[t]
+  \centering
+  \includegraphics[width=\linewidth]{fig_training.pdf}
+  \caption{Training dynamics (9-step moving average). Solid and dashed lines are a method's
+  first and second runs; only the baseline's second run has a saved log.
+  \textbf{Left:} zero-signal groups rise steadily for the baseline as the policy sharpens,
+  but stay near 25\% under the adaptive curriculum. \textbf{Right:} the fixed schedule's
+  responses keep growing as it moves onto the hardest buckets, to about 730 tokens over the
+  last 10 steps vs.\ 540--590 for the other runs.}
+  \label{fig:training}
+\end{figure}
+
+\begin{figure}[t]
+  \centering
+  \includegraphics[width=\linewidth]{fig_buckets.pdf}
+  \caption{Held-out success by difficulty bucket for the final checkpoints (share of the 16
+  samples that are correct, averaged over problems, and over runs for RLOO). $n$ is the
+  number of held-out problems in the bucket.}
+  \label{fig:buckets}
+\end{figure}
+
+\paragraph{The adaptive curriculum wastes fewer rollouts.} Under the baseline, the share of
+zero-signal groups climbs from about 20\% to 43\% over training (\figref{fig:training}): as
+the policy improves, more prompts become all-correct, and the hardest stay all-wrong.
+Under the adaptive sampler it stays near 25\% in both runs, a 40\% relative reduction:
+by the end of training, about 18 more of every 100 groups carry a gradient.
+
+\paragraph{It learns faster.} \figref{fig:checkpoints} shows held-out accuracy over
+training. The adaptive curriculum pulls ahead after about 20 updates and stays ahead: it
+reaches \passk{1} $\ge 0.543$ (95\% of the baselines' final 0.571) after 41 updates, while
+both baseline runs need 71. At 41 updates it scores 0.564 against 0.492 and 0.486 for the
+two baselines. Averaged over all checkpoints, its \passk{1} is 0.525 vs.\ 0.500, a
+difference of $+2.5$ points (95\% CI $+1.5$ to $+3.4$). The two baseline runs never differ by
+more than 2 points of \passk{1} at any checkpoint, which suggests that a gap of this
+size is not seed noise, although the curriculum's curve comes from a single run.
+
+\paragraph{The baseline catches up at \passk{1}, but not at \passk{16}.} By 100 updates the
+baseline closes the \passk{1} gap: final \passk{1} differs by $+0.5$ points on the test set
+and $+1.0$ on the held-out set, both with intervals that include zero (\tabref{tab:curriculum}). \passk{16} is
+different. On the held-out set the adaptive curriculum ends 4.4 points higher (CI $+2.3$ to
+$+6.5$), the same size as the $+4.0$ seen on the 50-problem test set, where every adaptive
+run solved 42/50 problems and every baseline run 40/50. The curves suggest why: in the
+first 10--20 updates the baselines' \passk{16} falls below the SFT model's (to 0.60 and
+0.65, from 0.67) and recovers only after 30--40 updates, so the baseline at first
+narrows the set of problems it can solve. The adaptive curriculum, which starts by sampling
+all six buckets equally and therefore over-samples hard problems relative to the data,
+never shows this dip. The fixed schedule, which starts on the easiest buckets, dips as
+much as the baseline. This explanation fits the data but is not tested directly.
+
+\paragraph{Where the gains come from.} \figref{fig:buckets} breaks held-out accuracy down
+by bucket. The adaptive curriculum gains most on 3-number problems that need $\div$ (0.35
+baseline vs.\ 0.59) or $\times$ (0.56 vs.\ 0.70), and a little on 4-number $\times$ problems
+(0.22 vs.\ 0.28). It gives back a few points on the two easy $+/-$ buckets (0.89 vs.\ 0.83
+and 0.84 vs.\ 0.79), which it samples less than their share of the data. 4-number problems
+that need $\div$ remain almost unsolved by every method ($\le$7\%).
+
+\paragraph{A fixed easy-to-hard schedule hurts.} The fixed schedule is 4.4 points worse
+at final \passk{1} on the held-out set (CI $-6.4$ to $-2.3$; $-4.2$ on the test set). Its
+held-out \passk{1} stalls at 0.51--0.53 after about 30 updates and dips to 0.49 at 80--90
+updates, when its window is on the hardest buckets (\figref{fig:checkpoints}), while it loses ground on
+the easy buckets (0.78 vs.\ 0.89 on 3-number $+/-$; 0.69 vs.\ 0.84 on 4-number $+/-$). Its
+responses grow to $\sim$730 tokens and more of its samples are truncated (32\%). Since it
+uses the same buckets as the adaptive sampler, the gap between the two is evidence that
+\emph{adapting to the current policy}, not merely ordering problems by difficulty, is what
+speeds up learning and avoids forgetting.
+
+% ===========================================================================
+\section{Discussion and Limitations}
+
+\paragraph{Faster, but not a higher ceiling at \passk{1}.} Each step still performs one
+gradient update with a fixed learning rate. Removing zero-signal groups means more of each
+batch carries signal, which shows up as faster progress early in training. Within 100
+updates, however, all methods approach a similar \passk{1}, which is partly bounded by
+truncation: about 30\% of RLOO samples hit the 1024-token limit regardless of curriculum.
+The lasting difference is in coverage (\passk{16}): the curriculum spends more effort on
+medium-hard problems and avoids the early narrowing seen in the baseline. In compute terms,
+reaching 95\% of the baseline's final \passk{1} took 41 rather than 71 updates, about 40\% fewer
+rollouts.
+
+\paragraph{Limitations.}
+\begin{itemize}
+  \item \textbf{Test sets.} The official test set has 50 problems. The 500-problem held-out
+        set comes from the training split, and about 2.6\% of it was seen by any one run.
+        This affects all methods alike, but it is not a fully clean test set.
+  \item \textbf{Few runs.} Each method was trained twice, but the checkpoint curves and the
+        held-out comparison have only one run per curriculum method. The bootstrap
+        intervals cover problem sampling, not seed noise; the baseline's two runs agree
+        within 2 points of \passk{1} at every checkpoint (though by up to 5 points of
+        \passk{16}), which suggests seed noise in \passk{1} is small.
+  \item \textbf{Short training.} 100 steps cover 12,800 of the 490k training problems; the
+        relative benefit of a curriculum may differ for longer runs.
+  \item \textbf{Hand-designed difficulty.} The buckets come from a Countdown-specific
+        solver. The sampler only needs a bucket id per prompt, so other signals (e.g.\
+        clustering by SFT pass rate) could be substituted in other domains.
+  \item \textbf{Truncation.} About 30\% of RLOO samples hit the 1024-token limit. A
+        larger budget or a length penalty may change the comparison.
+\end{itemize}
+
+\paragraph{Future work.} The most immediate next step is to train more seeds of the
+curriculum runs with saved checkpoints, which would put a confidence interval on the
+speed-up itself. Longer runs would show whether the baseline eventually closes the
+\passk{16} gap. The sampler could also be combined with DAPO-style filtering
+\cite{yu2025dapo} to discard the zero-signal groups that remain, or made finer-grained by
+scheduling individual prompts rather than whole buckets. Finally, the 4-number $\div$
+bucket, where success stays below 10\%, may need a different approach altogether, such as a
+teacher that generates easier ``stepping-stone'' variants of hard problems.
+
+% ===========================================================================
+\section{Conclusion}
+
+On Countdown with a 0.5B model, online RL with a verifier (RLOO) is far more effective
+than preference optimization (IPO), doubling \passk{1} over SFT. But RLOO wastes a growing
+share of its rollouts on groups with no learning signal. An adaptive curriculum that
+samples difficulty buckets by $p(1-p)$ removes 40\% of that waste, reaches 95\% of the baseline's
+final accuracy in about 40\% fewer updates, and ends with higher \passk{16}, although the baseline
+catches up at \passk{1} by the end of training. A fixed easy-to-hard schedule over the same
+buckets does worse. Adapting to the policy's current success rate, not ordering by
+difficulty, is the useful ingredient.
+
+\bibliographystyle{plainnat}
+\bibliography{references}
+
+% ===========================================================================
+\appendix
+\section{Hyperparameters}
+
+\begin{center}
+  \small
+  \begin{tabular}{lll}
+    \toprule
+    Stage & Setting & Value \\
+    \midrule
+    SFT  & base model / data & Qwen2.5-0.5B / reasoning traces of \cite{gandhi2025cognitive} \\
+         & optimizer, LR, schedule & AdamW, $5\times10^{-5}$, cosine with 5\% warmup \\
+         & epochs, batch & 6, 64 $\times$ 8 gradient accumulation \\
+    \midrule
+    IPO  & $\beta$, LR, epochs & 0.1, $5\times10^{-6}$, 1 \\
+         & batch, schedule, clipping & 64 $\times$ 16 accumulation, cosine with 5\% warmup, none \\
+         & log-probabilities & summed over response tokens \\
+    \midrule
+    RLOO & prompts / samples per step & 128 / 8 (1,024 rollouts) \\
+         & steps, LR, schedule & 100, $10^{-5}$, constant (AdamW, weight decay 0.01) \\
+         & $\lambda_{\mathrm{KL}}$, $\lambda_H$, clipping & $10^{-3}$, $10^{-3}$, none \\
+         & sampling & temperature 1.0, max 1024 new tokens \\
+         & importance-weight cap & 2 \\
+    \midrule
+    Curriculum & buckets & 6 (3/4 numbers $\times$ $\{+/-, \times, \div\}$) \\
+         & EMA $\alpha$, initial $p$, floor & 0.25, 0.5, 5\% per bucket \\
+         & fixed-schedule window & Gaussian, width 1 rank, center moving over 100 steps \\
+    \midrule
+    Eval & samples, decoding & 16 per problem; $T=0.6$, top-$p$ 0.95, top-$k$ 20, 1024 tokens \\
+    \bottomrule
+  \end{tabular}
+\end{center}
+
+\end{document}

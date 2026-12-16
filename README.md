@@ -37,7 +37,7 @@ see the report for the larger 500-problem held-out comparison.</sub>
 ## Limitations
 
 - The curriculum results on the held-out set come from **one run per curriculum method**,
-  so they are evidence, not proof. The two baseline runs agree within 2 points.
+  so they are evidence, not proof. The two baseline runs agree within 2 points of pass@1.
 - The held-out set is drawn from the training split; about 2.6% of it was seen in training.
 - Training was short (100 RLOO steps), and IPO was not fully tuned.
 
